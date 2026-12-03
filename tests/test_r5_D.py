@@ -56,7 +56,7 @@ class CardStamp(NodeCase):
         """R5-desk-004: a title, owner, description or comment edit keeps the block version; the draft must still go stale."""
         self.run_views(r"""
 const sent=[];
-const ctx={rest:async(url,o)=>{if(url==='/kanban/answer')sent.push(o.body);return{released:true}}};
+const ctx={rest:async(url,o)=>{if(url==='/kanban/answer')sent.push(o.body);return{ok:true,released:true}}};
 const it={...item,id:'kanban:default:a4',version:'1',title:'Ship the launch',ask:'Which day?',comments_sig:'1:a'};
 (async()=>{
  mount(ctx,it);

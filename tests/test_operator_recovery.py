@@ -59,6 +59,63 @@ all(render()).find(n=>n?.type==='textarea').props.onChange({target:{value:'Monda
 (async()=>{await find(render(),'Answer + unbl0ck').onClick();assert.equal(failures,1);assert.equal(refreshes,1)})().catch(e=>{console.error(e);process.exitCode=1});
 """)
 
+    def test_non_dispatched_card_can_be_answered_but_not_released(self):
+        self.run_views(r"""
+const posts=[];
+const ctx={rest:async(_,options)=>{posts.push(options.body);return {ok:true,released:false}}};
+item.release_blocked='Board default is not dispatched. You can answer, but release is disabled.';
+const render=()=>{cursor=0;return Item({ctx,item,n:1,refresh,askEnabled:false})};
+(async()=>{
+ const input=()=>all(render()).find(n=>n?.type==='textarea').props;
+ input().onChange({target:{value:'Monday'}});
+ assert.ok(all(render()).includes(item.release_blocked));
+ assert.ok(!all(render()).includes('Answer + unbl0ck'));
+ input().onKeyDown({key:'Enter',ctrlKey:true,preventDefault:()=>{}});
+ await new Promise(resolve=>setImmediate(resolve));
+ assert.equal(posts.length,1);assert.equal(posts[0].release,false);
+ state=[];item.tier='answered';
+ assert.ok(all(render()).includes(item.release_blocked));
+ assert.ok(!all(render()).includes('Release (unbl0ck)'));
+})().catch(e=>{console.error(e);process.exitCode=1});
+""")
+
+    def test_answer_post_failure_and_timeout_keep_draft_and_offer_retry(self):
+        self.run_views(r"""
+const schedule=setTimeout;
+global.setTimeout=(fn,ms,...args)=>schedule(fn,ms>1000?5:ms,...args);
+const posts=[];
+let finishTimedOutPost;
+const ctx={rest:async(_,options)=>{
+ posts.push(options.body);
+ if(posts.length===1)throw new Error('503: gateway unavailable');
+ if(posts.length===2)return {ok:false,detail:'gateway refused the answer'};
+ if(posts.length===3)return new Promise(resolve=>{finishTimedOutPost=resolve});
+ return {ok:true,released:true};
+}};
+const render=()=>{cursor=0;return Item({ctx,item,n:1,refresh,askEnabled:false})};
+const input=()=>all(render()).find(n=>n?.type==='textarea').props;
+const alert=()=>all(render()).find(n=>n?.props?.role==='alert')?.props.children;
+(async()=>{
+ input().onChange({target:{value:'Monday'}});
+ await find(render(),'Answer + unbl0ck').onClick();
+ assert.match(alert(),/failed to send answer.*HTTP 503/i);
+ await find(render(),'Retry answer').onClick();
+ assert.match(alert(),/failed to send answer.*gateway refused/i);
+ const retry=find(render(),'Retry answer').onClick();
+ await Promise.race([retry,new Promise((_,reject)=>schedule(()=>reject(new Error('answer never timed out')),500))]);
+ assert.match(alert(),/timed out.*may have/i);
+ finishTimedOutPost({ok:true,released:true});
+ await new Promise(resolve=>setImmediate(resolve));
+ state=[];
+ assert.equal(input().value,'Monday','failure and late completion must not discard the draft');
+ await find(render(),'Retry answer').onClick();
+ state=[];
+ assert.equal(input().value,'');
+ assert.equal(alert(),undefined);
+ assert.equal(posts.length,4);assert.ok(posts.every(post=>post.release && post.text==='Monday' && post.version==='1'));
+})().catch(e=>{console.error(e);process.exitCode=1});
+""")
+
     def test_source_fault_remount_preserves_answer_and_original_question_version(self):
         self.run_views(r"""
 const ctx={rest:async()=>({ok:true})};

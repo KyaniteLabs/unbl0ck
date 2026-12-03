@@ -1500,6 +1500,40 @@ def _boards() -> list[str]:
     return out or ["default"]
 
 
+def _dispatch_board_allowlist() -> set[str] | None:
+    """An omitted allowlist keeps Hermes' all-active-boards default; an empty one allows none."""
+    try:
+        from hermes_cli.config import load_config_readonly  # type: ignore
+
+        config = load_config_readonly()
+        if getattr(config, "read_error", None) is not None:
+            raise ValueError("unreadable configuration")
+        kanban = config.get("kanban", {})
+        dispatch = kanban.get("dispatch", {})
+        if not isinstance(dispatch, dict):
+            raise ValueError("expected a dispatch mapping")
+        if "boards" not in dispatch:
+            return None
+        boards = dispatch["boards"]
+        if not isinstance(boards, list):
+            raise ValueError("expected a list")
+        allowed = set()
+        for board in boards:
+            slug = normalize_board_slug(board) if isinstance(board, str) else None
+            if slug is None:
+                raise ValueError("expected a board slug")
+            allowed.add(slug)
+        return allowed
+    except Exception as exc:  # noqa: BLE001 - never guess which board can resume
+        raise RuntimeError("Kanban release is disabled: check Hermes config for kanban.dispatch.boards.") from exc
+
+
+def _dispatch_release_block(board: str, allowed: set[str] | None) -> str:
+    if allowed is not None and board not in allowed:
+        return f"Board {board!r} is not dispatched (kanban.dispatch.boards). You can answer, but release is disabled."
+    return ""
+
+
 def _latest_block_event(events: Iterable[Any]) -> Any | None:
     """The newest block-family event; ``triage`` cards carry ``block_loop_detected``."""
     return next(
@@ -1881,7 +1915,14 @@ def kanban_items(
     items: list[dict[str, Any]] = []
     author = principal_author()
     pending: dict[str, str] | None = None  # read only when an answered card turns up
+    dispatch_error = ""
+    try:
+        allowed = _dispatch_board_allowlist()
+    except RuntimeError as exc:
+        allowed = None
+        dispatch_error = str(exc)
     for board in boards or _boards():
+        release_blocked = dispatch_error or _dispatch_release_block(board, allowed)
         try:
             conn = kbc.connect(board=board)
         except Exception as exc:  # noqa: BLE001 - one board must not hide the others
@@ -1928,7 +1969,9 @@ def kanban_items(
                             # Your answer is posted but releasing the card failed: keep it in
                             # front of you so the release can be retried.
                             tier = "release_failed"
-                            why = "Your answer is posted, but the card could not be unblocked; retry the release"
+                            why = "Your answer is posted, but the card could not be unblocked"
+                            if not release_blocked:
+                                why += "; retry the release"
                         elif (
                             str(getattr(task.status, "value", task.status))
                             in RELEASABLE_STATUSES
@@ -1936,7 +1979,9 @@ def kanban_items(
                             # Answered and kept blocked: nothing more to answer, but it must stay
                             # reachable so it can be released later.
                             tier = "answered"
-                            why = "You answered and kept it blocked; release it when it is ready"
+                            why = "You answered and kept it blocked"
+                            if not release_blocked:
+                                why += "; release it when it is ready"
                         else:
                             continue  # answered triage card: nothing left for you to do here
                     if tier == "ask":
@@ -1987,6 +2032,8 @@ def kanban_items(
                     }
                     if stale:
                         item["stale"] = True
+                    if release_blocked:
+                        item["release_blocked"] = release_blocked
                     items.append(item)
         except Exception as exc:  # noqa: BLE001 - per-board failure must be visible
             if errors is not None:
@@ -4916,6 +4963,9 @@ def answer_card(
     if release and version is None:
         raise ValueError("queue version is required to release a card")
     if release:
+        blocked = _dispatch_release_block(board, _dispatch_board_allowlist())
+        if blocked:
+            raise RuntimeError(blocked)
         # Check recovery state before posting or releasing, so a damaged record cannot
         # turn a successful action into a late, misleading failure or be overwritten.
         load_pending_releases(home, strict=True)
@@ -5450,8 +5500,7 @@ def pocket_pack(queue: dict[str, Any], limit: int = 6) -> dict[str, Any]:
                 "effect": "No change",
                 "tone": "neutral",
             }
-            if str(getattr(it.get("status"), "value", it.get("status"))) == CardStatus.TRIAGE.value:
-                # A block loop is not ours to release; the unblock would be refused.
+            if it.get("release_blocked") or str(getattr(it.get("status"), "value", it.get("status"))) == CardStatus.TRIAGE.value:
                 options = [
                     {
                         "label": "Answer, keep blocked",

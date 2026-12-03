@@ -1009,6 +1009,21 @@ function withinDeadline(t0, step) {
   )
 }
 
+const ANSWER_POST_TIMEOUT_MS = 15000
+async function postAnswer(ctx, body) {
+  let timer
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => reject(new Error('The request timed out. The answer may have reached Hermes; check the refreshed card before retrying.')), ANSWER_POST_TIMEOUT_MS)
+  })
+  try {
+    const reply = await Promise.race([ctx.rest('/kanban/answer', { method: 'POST', body }), deadline])
+    if (reply?.ok !== true) throw new Error(reply?.detail || 'Hermes did not confirm the answer request.')
+    return reply
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
 function actionErrorText(error) {
   const fallback = 'Could not confirm the action. Check the refreshed card before trying again.'
   const raw = typeof error === 'string' ? error : error?.message
@@ -1179,10 +1194,10 @@ function Item({ ctx, item, n, refresh, askEnabled, capabilities, hidden = false,
 
   // onOk runs the moment the request succeeded, before the queue refresh: a slow or hung
   // refresh must not delay Undo or draft clearing, which only depend on the request result.
-  const run = async (fn, okFor, cue = 'ok', onOk = null, releases = false) => {
+  const run = async (fn, okFor, cue = 'ok', onOk = null, releases = false, answerRequest = null) => {
     if (pendingReleaseActions.has(askId)) return null
     setBusy(true)
-    const action = { message: '', at: Date.now() }
+    const action = { message: '', at: Date.now(), answerRequest }
     if (releases) pendingReleaseActions.set(askId, action)
     const settleRelease = () => {
       if (pendingReleaseActions.get(askId) === action) pendingReleaseActions.delete(askId)
@@ -1206,8 +1221,12 @@ function Item({ ctx, item, n, refresh, askEnabled, capabilities, hidden = false,
     } catch (e) {
       sfx.play('err')
       petEmit('err')
+      const detail = actionErrorText(e)
+      const answerPosted = /answer (?:was|is already) posted.*could not be unblocked/i.test(detail)
       if (actionErrors.get(askId) === action) {
-        action.message = actionErrorText(e)
+        action.message = !answerRequest || answerPosted
+          ? detail
+          : `${answerRequest.draft ? 'Failed to send answer' : 'Could not confirm release'}. ${detail}`
         action.at = Date.now()
         setActionErrorRevision(revision => revision + 1)
       }
@@ -1215,7 +1234,8 @@ function Item({ ctx, item, n, refresh, askEnabled, capabilities, hidden = false,
       // An answer may have been posted before its release failed. Re-read the source so
       // recovery actions and changed questions appear without waiting for the next poll.
       settleRelease()
-      await refresh()
+      if (answerRequest && !answerPosted) void refresh()
+      else await refresh()
       return null
     } finally {
       settleRelease()
@@ -1223,14 +1243,13 @@ function Item({ ctx, item, n, refresh, askEnabled, capabilities, hidden = false,
       setBusy(false)
     }
   }
+  const releaseBlocked = item.release_blocked
+  const canRelease = !triage && !releaseBlocked
   const send = async release => {
-    if (answerStale) return null
+    if (answerStale || (release && !canRelease)) return null
     const submittedDraft = answerDrafts.get(askId)
     const result = await run(
-      () => ctx.rest('/kanban/answer', {
-        method: 'POST',
-        body: { board: item.board, task_id: item.task_id, text: answer, release, version: item.version }
-      }),
+      () => postAnswer(ctx, { board: item.board, task_id: item.task_id, text: answer, release, version: item.version }),
       r => (triage
         ? `Answered ${item.task_id} (triage)`
         : r && r.released
@@ -1240,21 +1259,19 @@ function Item({ ctx, item, n, refresh, askEnabled, capabilities, hidden = false,
       // A source fault can remount this card and accept a newer draft while this
       // request is in flight. Its late completion owns only the submitted record.
       r => { if (r && answerDrafts.get(askId) === submittedDraft) updateAnswer('') },
-      release
+      release,
+      { draft: submittedDraft, release }
     )
     return result
   }
-  const sendPrimary = () => send(!triage)
+  const sendPrimary = () => send(canRelease)
   // Answered already (kept blocked, or the release failed): only the release is left to do.
   const answered = isKanban && !triage && (item.tier === 'answered' || item.tier === 'release_failed')
-  const release = () =>
+  const release = () => canRelease &&
     run(
-      () => ctx.rest('/kanban/answer', {
-        method: 'POST',
-        body: { board: item.board, task_id: item.task_id, text: '', release: true, version: item.version }
-      }),
+      () => postAnswer(ctx, { board: item.board, task_id: item.task_id, text: '', release: true, version: item.version }),
       r => (r && r.released ? `Unblocked ${item.task_id}` : `Could not unblock ${item.task_id}`),
-      'ok', null, true
+      'ok', null, true, { release: true }
     )
   const dismiss = async (path, kind, cue, took) => {
     const seq = ++undoSeq
@@ -1264,7 +1281,10 @@ function Item({ ctx, item, n, refresh, askEnabled, capabilities, hidden = false,
   const hide = () => dismiss('/hide', 'hidden', 'warn', r => !!r)
   const outsideDone = () => dismiss('/outside/done', 'done', 'ok', r => !!(r?.hidden || r?.done))
   const ready = !busy && answer.trim().length > 0 && !answerStale
-  const saysKeep = !triage && KEEP_BLOCKED.test(answer)
+  const saysKeep = canRelease && KEEP_BLOCKED.test(answer)
+  const failedAnswer = actionErrors.get(askId)?.answerRequest
+  const retryAnswer = actionError && !answered && failedAnswer?.draft &&
+    failedAnswer.draft === savedDraft && (!failedAnswer.release || canRelease)
   const outsideBody = outsideText?.__ctx === ctxNow ? outsideText.text : item.ask
   // The note says so whenever the text on screen is the excerpt: before Full text is opened,
   // after it is closed again, and while a different version is cached.
@@ -1485,6 +1505,8 @@ function Item({ ctx, item, n, refresh, askEnabled, capabilities, hidden = false,
 
   const answerButtons = triage
     ? [button({ kind: 'primary', keycap: '⏎', disabled: !ready, onClick: sendPrimary, title: '⌘/Ctrl + Enter · triage cards stay in triage', children: 'Answer (stays in triage)' })]
+    : releaseBlocked
+    ? [button({ kind: 'primary', keycap: '⏎', disabled: !ready, onClick: sendPrimary, children: 'Answer, keep blocked' })]
     : [
         button({ kind: 'primary', keycap: saysKeep ? undefined : '⏎', disabled: !ready, onClick: sendPrimary, title: saysKeep ? 'Your answer says to keep it blocked' : '⌘/Ctrl + Enter', children: 'Answer + unbl0ck' }),
         button({ keycap: saysKeep ? '⏎' : undefined, disabled: !ready, onClick: () => send(false), title: saysKeep ? '⌘/Ctrl + Enter now keeps it blocked, because your answer says so' : undefined, children: 'Answer, keep blocked' })
@@ -1499,8 +1521,8 @@ function Item({ ctx, item, n, refresh, askEnabled, capabilities, hidden = false,
 
   const actions = answered
     ? [
-        jsx('div', { className: 'ub-hint', role: 'note', children: 'Your answer is on the card. Release it when the work can go on.' }),
-        jsxs('div', { className: 'ub-btns', children: [button({ kind: 'primary', disabled: busy, onClick: release, children: 'Release (unbl0ck)' })] }),
+        jsx('div', { className: 'ub-hint', role: 'note', children: canRelease ? 'Your answer is on the card. Release it when the work can go on.' : 'Your answer is on the card.' }),
+        canRelease ? jsxs('div', { className: 'ub-btns', children: [button({ kind: 'primary', disabled: busy, onClick: release, children: 'Release (unbl0ck)' })] }) : null,
         jsxs('div', { className: 'ub-btns tools', children: tools })
       ]
     : isKanban
@@ -1522,7 +1544,7 @@ function Item({ ctx, item, n, refresh, askEnabled, capabilities, hidden = false,
         }),
         answerStale ? jsx('div', { className: 'ub-hint', role: 'status', children: 'This draft is for an older version of this card. Clear it before answering the refreshed question.' }) : null,
         saysKeep ? jsx('div', { className: 'ub-hint', role: 'status', children: 'Your answer says to keep it blocked, so ⌘/Ctrl + Enter now means ANSWER, KEEP BLOCKED.' }) : null,
-        jsxs('div', { className: 'ub-btns', children: answerButtons }),
+        jsxs('div', { className: 'ub-btns', children: [...answerButtons, retryAnswer ? button({ kind: 'ghost', disabled: !ready, onClick: () => send(failedAnswer.release), children: 'Retry answer' }) : null] }),
         jsxs('div', { className: 'ub-btns tools', children: tools })
       ]
     : isPrompt
@@ -1694,6 +1716,7 @@ function Item({ ctx, item, n, refresh, askEnabled, capabilities, hidden = false,
         isOutside && item.truncated ? jsx('div', { className: 'ub-hint', role: 'note', children: 'This export exceeds 256 KiB. Only the beginning is shown; read the complete text in the original app.' }) : null,
         jsx('div', { className: 'ub-act', children: [
           actionError ? jsx('div', { className: 'ub-fault', role: 'alert', children: actionError }) : null,
+          releaseBlocked ? jsx('div', { className: 'ub-hint', role: 'note', children: releaseBlocked }) : null,
           ...actions
         ] }),
         helpLimit,

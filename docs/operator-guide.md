@@ -14,6 +14,16 @@ An empty incomplete queue does not mean everything is clear.
 | Pairing request | Read the admin approval command or open Pairing | Approve through native Hermes. Expired requests disappear. The requester’s pairing code is never exposed. |
 | Outside Hermes | Read **Act in**, then finish in the original app | **Done** is local and reversible for both kinds: it clears the card from UNBL0CK and nothing else. It never sends mail or completes the task in the original app. A filed record is kept, marked done, for 15 minutes so Undo works, then deleted. Folder **Done** hides that file version; it does not edit, move or delete the source file. |
 
+When `kanban.dispatch.boards` is set in Hermes config, the queue still shows blocked
+cards outside that list. It labels those boards as not dispatched: you can post an
+answer, but you cannot release the card from UNBL0CK. Omit the list to keep the usual
+all-active-boards behavior; an empty list disables all releases.
+
+If Desktop cannot confirm the answer POST, it keeps your draft and offers **Retry
+answer** while the same question is still open. A timeout does not prove the answer
+failed to arrive. Check the refreshed card: if the answer is already posted and the
+card is still blocked, use **Release (unbl0ck)** instead of posting again.
+
 **Not for me** hides the current item version. A source change makes it eligible again.
 **Undo** history keeps the five most recent local dismissals (Not for me and Done), newest
 first, each with its own Undo button. An entry lasts 12 seconds, pauses expiry while
