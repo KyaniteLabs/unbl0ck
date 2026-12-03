@@ -52,8 +52,8 @@ class AnswerContract(unittest.TestCase):
         self.client = TestClient(app)
         self.addCleanup(self.client.close)
 
-    def block(self, title="Choose", reason="Needs CEO approval"):
-        with kanban_db_connect.connect(board="default") as conn:
+    def block(self, title="Choose", reason="Needs CEO approval", *, board="default"):
+        with kanban_db_connect.connect(board=board) as conn:
             tid = kanban_db.create_task(conn, title=title, body="", assignee="worker")
             tid = getattr(tid, "id", tid)
             kanban_db.block_task(conn, tid, reason=reason, kind="needs_input")
@@ -81,6 +81,35 @@ class AnswerContract(unittest.TestCase):
         return self.client.post("/kanban/answer", json=body)
 
     # --- versions -------------------------------------------------------------------------
+
+    def test_dispatch_allowlist_labels_cards_and_guards_both_release_actions(self):
+        kanban_db.create_board("factory")
+        legacy, legacy_version = self.block()
+        factory, factory_version = self.block(board="factory")
+        self.assertFalse(any(card.get("release_blocked") for card in needs.kanban_items()))
+        config = self.home / "config.yaml"
+        config.write_text("kanban:\n  dispatch:\n    boards: [factory]\n", encoding="utf-8")
+
+        cards = {card["task_id"]: card for card in self.client.get("/queue").json()["items"]}
+        self.assertIn("not dispatched", cards[legacy]["release_blocked"])
+        self.assertFalse(cards[factory].get("release_blocked"))
+        denied = self.post(legacy, version=legacy_version, release=True)
+        self.assertEqual(denied.status_code, 409)
+        self.assertEqual(denied.json()["detail"], cards[legacy]["release_blocked"])
+        self.assertEqual(self.comments(legacy), [])
+
+        self.assertEqual(self.post(legacy, version=legacy_version).status_code, 200)
+        self.assertEqual(self.post(legacy, version=legacy_version, text="", release=True).status_code, 409)
+        with kanban_db_connect.connect(board="default") as conn:
+            self.assertEqual(kanban_db.get_task(conn, legacy).status, "blocked")
+        self.assertEqual(self.comments(legacy), ["Use option A é ✓"])
+
+        released = self.post(factory, board="factory", version=factory_version, release=True)
+        self.assertEqual(released.status_code, 200)
+        self.assertTrue(released.json()["released"])
+
+        config.write_text("kanban:\n  dispatch:\n    boards: []\n", encoding="utf-8")
+        self.assertTrue(all(card.get("release_blocked") for card in needs.kanban_items()))
 
     def test_versioned_answer_reports_the_version_it_applied_to(self):
         tid, version = self.block()

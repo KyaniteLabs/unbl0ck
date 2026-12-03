@@ -180,20 +180,14 @@ if (since !== 30) throw new Error(`oldest ask timestamp was ${since}`);
         )
 
     def test_every_answer_post_sends_the_card_version(self):
-        # A stricter static check than the substrings above (not a render test; see F20 notes): each
-        # /kanban/answer call's body, in the source and the built file, must carry `version`.
         for name in ("src/plugin.src.js", "plugin.js"):
             text = (ROOT / "desktop" / name).read_text()
-            calls = re.findall(
-                r"ctx\.rest\('/kanban/answer',\s*\{(.*?)\n\s*\}\)", text, re.DOTALL
-            )
-            self.assertGreaterEqual(len(calls), 2, name)  # answer and release
+            self.assertEqual(text.count("ctx.rest('/kanban/answer',"), 1, name)
+            self.assertIn("ctx.rest('/kanban/answer', { method: 'POST', body })", text)
+            calls = re.findall(r"postAnswer\(ctx,\s*\{([^}]*)\}\)", text)
+            self.assertEqual(len(calls), 2, name)
             for body in calls:
-                self.assertRegex(
-                    body,
-                    r"body:\s*\{[^}]*\bversion:\s*(?:item\.version|answerVersion)\b",
-                    name,
-                )
+                self.assertRegex(body, r"\bversion:\s*item\.version\b", name)
 
     def test_refreshed_kanban_card_keeps_drafts_stale_and_rejects_old_suggestions(self):
         script = r"""const fs = require('fs');
@@ -218,7 +212,7 @@ const Item = new Function('env', `with(env) { ${views}; return Item; }`)(env);
 function all(n) { if (n == null) return []; if (Array.isArray(n)) return n.flatMap(all); if (typeof n !== 'object') return [n]; return [n, ...all(n.props?.children)]; }
 function render(item) { cursor = 0; return Item({ctx, item, n: 1, refresh: async () => {}, askEnabled: true}); }
 const requests = [];
-const ctx = {rest: async (url, options) => { requests.push({url, ...options}); return url === '/card/ask' ? {reply: 'Stage the staging environment.'} : {released: true}; }};
+const ctx = {rest: async (url, options) => { requests.push({url, ...options}); return url === '/card/ask' ? {reply: 'Stage the staging environment.'} : {ok: true, released: true}; }};
 const base = {id: 'kanban:board:task', task_id: 'task', board: 'board', source: 'kanban', tier: 'ask', status: 'blocked', version: 'v1', title: 'Staging deploy?', ask: 'May I stage it?', since: 1};
 (async () => {
   let tree = render(base);
