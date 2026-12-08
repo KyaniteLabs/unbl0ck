@@ -292,29 +292,56 @@ def _patterns(
     # a named gate; the audit's false negatives were all of this shape.
     pats["_GATE"] = _c(
         r"\b(until ({P}|the {C}|{C}) (signs? off|approves|decides|confirms|replies|answers)"
+        r"|({P}|the {C}|{C}|principal) (decides|approves|signs? off|confirms|chooses|picks)"
         r"|{C}[- ](gate|gated|word|decision|approval|call|sign[- ]?off)"
-        r"|({P}|{C}|principal)(['’]s)? (approval|decision|call|word|go|ok|sign[- ]?off|review|answer|reply|input|choice)"
+        r"|({P}|{C}|principal)(['’]s)? (?:\w+(?:[-’']\w+)? ){0,2}(approval|decision|call|word|go|ok|sign[- ]?off|review|answer|reply|input|choice|pick|ruling|verdict)"
         r"|(awaiting|waiting (on|for)|needs?|requires?|blocked on|blocked pending|pending) ({P}|the {C}|{C}|principal|(the )?human)"
         r"|(approval|decision|sign[- ]?off|input|answer|reply|go|ok) from ({P}|the {C}|{C}|(the )?principal|(the )?human|you)"
+        r"|(approval|decision|sign[- ]?off|input|answer|reply|pick|ruling|verdict)(?: (?!to\b)\w+(?:[-’']\w+)?){0,4} to ({P}|the {C}|{C}|(the )?principal|(the )?human|you)"
+        r"|missing input(?=\s*=)"
         r"|(can['’]?t|cannot|can not) \w+( \w+)? without (your|({P}|the {C}|{C}|(the )?principal)(['’]s)?) "
         r"(approval|decision|sign[- ]?off|input|answer|go|ok)"
         r"|^\W*please (approve|decide|choose|pick|confirm|sign)"
         r"|(awaiting|waiting (on|for)|needs?|requires?|blocked (on|pending)|pending) your "
         r"(approval|decision|call|word|go|ok|sign[- ]?off|review|answer|reply|input|choice)"
-        r"|({P}|{C}) (must|to) (approve|decide|choose|pick|confirm|review|answer|reply|open|click|sign)"
+        r"|({P}|{C}) (must|to) (approve|decide|choose|pick|confirm|review|answer|reply|open|click|sign|run|paste|install|execute)"
         r"|(which|what) (one|option|choice) do you (prefer|want|choose)"
         r"|human[- ]gate"
         # Role-addressed asks name another seat's role (operator/owner input, an
         # authorized deployment route), not the principal; only the configured role
         # words and "principal" gate here. An install whose principal is addressed
         # as "the operator" sets the role_words setting instead.
-        r"|([A-Za-z]+/)?({C}|principal) (input|decision|approval|answer|call) (is |are )?(needed|required)"
+        r"|({C}|principal) (input|decision|approval|answer|call) (is |are )?(needed|required)"
         r"|({P}|{C}|principal) (approved|authorized|authorised|signed off)"
         # The authorized-noun must sit next to the thing it gates ("authorized host
         # route"); one intervening word ("authorized root deployment route") is
         # deployment mechanics addressed to whoever runs the deploy.
         r"|(authorized|authorised|approved|permitted) (host|root|repository|repo|publishing|writer)\b[^.\n]{0,6}(route|access|path|executor)"
         r"|(credentials?|api[- ]?keys?|tokens?) (are |is )?(dead|expired|missing|needed|required|revoked))\b",
+        re.IGNORECASE,
+    )
+    # Manual / hands-on steps (a staged root or sudo command to paste or run) that
+    # the agent cannot run itself, regardless of block_kind.
+    pats["_HANDS_ON"] = _c(
+        r"\b(?:one|single|only) (?:root|sudo|manual) (?:command|step|install|script)"
+        r"(?: on [^.;\n]+)? (?:remains?|left)\b"
+        r"|\b(?:one|a|single) paste (?:finishes|completes|clears|runs|applies)\b"
+        r"|\b(?:staged|following|manual) (?:root |sudo )?(?:command|cmd|script|installer|step)"
+        r"(?: [^.;\n]{0,40})?(?:\s+(?:to (?:paste|run|execute)|remains?|ready|below)|\s*:)"
+        r"|\b(?:paste|run|execute) (?:the )?(?:staged|following) "
+        r"(?:command|cmd|script|installer|step)\b"
+        r"|\b(?:command|step) to (?:paste|run|execute)\b"
+        r"|\b(?:manual|hands[- ]on) (?:step|action|intervention) "
+        r"(?:is )?(?:needed|required|remains?|left)\b"
+        r"|\b(?:please|to) (?:run|paste|execute) "
+        r"(?:this|the (?:staged|following)|on (?:the )?host)\b"
+        r"|\b(?:a|one) (?:root|sudo|manual) step[^.\n]{0,40}"
+        r"\b(?:remains?|left|to (?:run|paste|execute)|for (?:you|{P}|{C}|principal|human))\b"
+        r"|(?:(?::|`|\b(?:run|paste|execute))\s+)sudo\s+(?!password\b)[a-z0-9_./-]+"
+        r"|\bsudo\s+(?:-[A-Za-z]+\s+)?(?!password\b)(?:bash|sh|zsh|dash|apt(?:-get)?|dnf|yum|pacman|zypper|apk|"
+        r"systemctl|service|install|chmod|chown|chgrp|cp|mv|ln|rm|mkdir|tee|"
+        r"python[0-9.]*|pip[0-9.]*|uv|npm|pnpm|yarn|docker|podman|ufw|nginx|certbot|"
+        r"make|cmake|cargo|go|env|\.?/[a-z0-9_./-]+)\b",
         re.IGNORECASE,
     )
     # Weaker cue, trusted only together with an explicit needs_input kind. The
@@ -1354,7 +1381,11 @@ def recent_comments(item: dict[str, Any], limit: int = 6) -> list[dict[str, Any]
 # --- classification (pure) -----------------------------------------------------------------
 
 _gates = _load_sibling("gates")
-_any_gate, _any_name = _gates._any_gate, _gates._any_name
+_any_gate, _any_hands_on, _any_name = (
+    _gates._any_gate,
+    _gates._any_hands_on,
+    _gates._any_name,
+)
 
 
 
@@ -1366,8 +1397,8 @@ _YOUR_GATE = re.compile(
 )
 
 
-def kanban_needs_you(reason: str, kind: str | None) -> str | None:
-    """Why a blocked card's latest block is waiting on the principal, or None."""
+def _reason_needs_you(reason: str, kind: str | None) -> str | None:
+    """Classify one text string (a block reason, or a card title/body for initial_status)."""
     reason = (reason or "").strip()
     reason = re.sub(
         r"\b(?P<verb>is|are|was|were|do|does|did|can|should|may|could|would|must)n['’]t\b",
@@ -1391,8 +1422,30 @@ def kanban_needs_you(reason: str, kind: str | None) -> str | None:
         )
     if _any_gate(reason, pats):
         return "Block reason names a decision for you"
+    if _any_hands_on(reason, pats):
+        return "Hands-on step for you"
     if (kind or "") == "needs_input" and _any_name(reason, pats):
         return "Blocked for your input"
+    return None
+
+
+def kanban_needs_you(
+    reason: str,
+    kind: str | None,
+    *,
+    title: str = "",
+    body: str = "",
+) -> str | None:
+    """Why a blocked card's latest block is waiting on the principal, or None."""
+    why = _reason_needs_you(reason, kind)
+    if why:
+        return why
+    if (reason or "").strip() in ("", "initial_status"):
+        for candidate in (title, body):
+            if candidate and candidate.strip():
+                why = _reason_needs_you(candidate, kind)
+                if why:
+                    return why
     return None
 
 
@@ -1940,7 +1993,22 @@ def kanban_items(
                     block = _latest_block(conn, kanban_db, task.id)
                     payload = (block.payload or {}) if block else {}
                     reason = str(payload.get("reason") or "")
-                    why = kanban_needs_you(reason, payload.get("kind"))
+                    block_kind = payload.get("kind")
+                    if block_kind is None and reason.strip() in ("", "initial_status"):
+                        block_kind = getattr(task, "block_kind", None)
+                    title = str(getattr(task, "title", None) or "")
+                    body = str(getattr(task, "body", None) or "")
+                    why = kanban_needs_you(reason, block_kind, title=title, body=body)
+                    ask = reason
+                    if why and reason.strip() in ("", "initial_status"):
+                        for candidate in (title, body):
+                            if (
+                                candidate
+                                and candidate.strip()
+                                and _reason_needs_you(candidate, block_kind)
+                            ):
+                                ask = candidate
+                                break
                     tier = "ask"
                     stale = False
                     if not why:
@@ -2016,7 +2084,7 @@ def kanban_items(
                         "board": board,
                         "task_id": task.id,
                         "title": task.title,
-                        "ask": reason,
+                        "ask": ask,
                         "why": why,
                         "tier": tier,
                         "owner": task.assignee,

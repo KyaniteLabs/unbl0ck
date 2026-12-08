@@ -1280,5 +1280,177 @@ class QueueWarnings(unittest.TestCase):
             )
 
 
+class QueueDetectionRegressions(unittest.TestCase):
+    """Regressions for GH issues #90, #91, #92, and #93."""
+
+    def test_initial_status_reads_title_and_body_for_asks_and_keeps_stuck_otherwise(self):
+        self.assertIsNone(needs.kanban_needs_you("initial_status", None))
+
+        held_title = task(
+            task_id="t_title",
+            title="APPROVAL HOLD: publish the release (Ada decides)",
+            body="",
+            block_kind=None,
+        )
+        held_body = task(
+            task_id="t_body",
+            title="Publish release",
+            body="Waiting for Ada's approval before tagging.",
+            block_kind=None,
+        )
+        empty_reason = task(
+            task_id="t_empty",
+            title="Release gate: Ada must sign off",
+            body="",
+            block_kind=None,
+        )
+        held_no_ask = task(
+            task_id="t_stuck",
+            title="APPROVAL HOLD: draft release",
+            body="Waiting on CI",
+            block_kind=None,
+        )
+        non_initial_ci = task(
+            task_id="t_ci",
+            title="Release (Ada decides)",
+            body="",
+            block_kind=None,
+        )
+        tasks = [held_title, held_body, empty_reason, held_no_ask, non_initial_ci]
+        events = {
+            "t_title": [block_event(reason="initial_status", kind=None)],
+            "t_body": [block_event(reason="initial_status", kind=None)],
+            "t_empty": [block_event(reason="", kind=None)],
+            "t_stuck": [block_event(reason="initial_status", kind=None)],
+            "t_ci": [block_event(reason="Waiting on CI", kind=None)],
+        }
+        kdb = fake_db(
+            list_tasks=lambda conn, status=None: tasks if status == "blocked" else [],
+            list_events=lambda conn, task_id: events[task_id],
+        )
+        with fake_hermes(kdb, fake_connect()):
+            by_id = {it["task_id"]: it for it in needs.kanban_items(["factory"])}
+
+        self.assertEqual(by_id["t_title"]["tier"], "ask")
+        self.assertEqual(by_id["t_title"]["ask"], "APPROVAL HOLD: publish the release (Ada decides)")
+        self.assertEqual(by_id["t_body"]["tier"], "ask")
+        self.assertEqual(by_id["t_body"]["ask"], "Waiting for Ada's approval before tagging.")
+        self.assertEqual(by_id["t_empty"]["tier"], "ask")
+        self.assertEqual(by_id["t_stuck"]["tier"], "stuck")
+        self.assertIn("Held on creation", by_id["t_stuck"]["why"])
+        self.assertEqual(by_id["t_ci"]["tier"], "stuck")
+
+    def test_pick_ruling_verdict_missing_input_and_routed_to_principal_detected(self):
+        for reason, kind in [
+            ("Missing input = Ada's pick (A, B or C).", None),
+            ("Missing input = Ada's icon pick (A, B or C).", None),
+            ("Held per Ada's own ruling on this card: the sitting is still open.", None),
+            ("The card routes the outstanding retention decision to Ada.", "capability"),
+            ("Waiting for Ada's verdict on the redesign.", None),
+            ("Ada's final architecture verdict is needed.", None),
+            ("Send the approval for v2 to Ada.", None),
+            ("Return the answer to the CEO.", None),
+            ("Missing input = choose region A or B.", None),
+        ]:
+            with self.subTest(reason=reason, kind=kind):
+                self.assertTrue(needs.kanban_needs_you(reason, kind), reason)
+
+        for reason, kind in [
+            ("no new Ada approval requested", None),
+            ("no new Ada icon pick requested", None),
+            ("Ada 14:02 stop all deploys", None),
+            ("We will deploy once Ada decides", "needs_input"),
+        ]:
+            with self.subTest(reason=reason, kind=kind):
+                self.assertIsNone(needs.kanban_needs_you(reason, kind), reason)
+
+    def test_hands_on_manual_steps_and_staged_commands_queued_as_asks(self):
+        staged = (
+            "All of our work is done and merged; one root command on the host remains, "
+            "which policy denies to this seat. One paste finishes it: sudo bash install.sh"
+        )
+        for reason, kind in [
+            (staged, "capability"),
+            ("Ada must run the staged root installer.", None),
+            ("Ada to paste the recovery token.", None),
+            ("Ada must install the systemd unit.", None),
+            ("Ada must execute the host migration.", None),
+            ("Staged root command: systemctl restart hermes", "capability"),
+        ]:
+            with self.subTest(reason=reason, kind=kind):
+                self.assertTrue(needs.kanban_needs_you(reason, kind), reason)
+
+        for reason, kind in [
+            ("Missing network access to registry host", "capability"),
+            ("No manual step is needed; CI runs the install", "capability"),
+        ]:
+            with self.subTest(reason=reason, kind=kind):
+                self.assertIsNone(needs.kanban_needs_you(reason, kind), reason)
+
+        staged_card = task(task_id="t_cmd", title="Install host agent", block_kind="capability")
+        cap_card = task(task_id="t_cap", title="Registry firewall", block_kind="capability")
+        events = {
+            "t_cmd": [block_event(reason=staged, kind="capability")],
+            "t_cap": [block_event(reason="Missing network access to registry host", kind="capability")],
+        }
+        kdb = fake_db(
+            list_tasks=lambda conn, status=None: [staged_card, cap_card] if status == "blocked" else [],
+            list_events=lambda conn, task_id: events[task_id],
+        )
+        with fake_hermes(kdb, fake_connect()):
+            by_id = {it["task_id"]: it for it in needs.kanban_items(["factory"])}
+
+        self.assertEqual(by_id["t_cmd"]["tier"], "ask")
+        self.assertIn("sudo bash install.sh", by_id["t_cmd"]["ask"])
+        self.assertEqual(by_id["t_cap"]["tier"], "stuck")
+        self.assertIn("route to Platform", by_id["t_cap"]["why"])
+
+    def test_owner_operator_qualifiers_and_passing_name_mentions_not_queued(self):
+        for reason in [
+            "Owner decision needed: the org owner adds the required check, or the card owner re-issues the card.",
+            "Robin/operator input is needed to reconcile a contradictory judge.",
+            (
+                "Deliverables are done. Remaining: Security review on the PR before Platform merges; "
+                "Robin's overlap check. Ada's batch is tracked on another card."
+            ),
+            "Tests fail on the arm64 runner; Ada was told",
+            "Waiting on Robin to review Ada's PR.",
+        ]:
+            with self.subTest(reason=reason):
+                self.assertIsNone(needs.kanban_needs_you(reason, "needs_input"), reason)
+
+        for reason, kind in [
+            ("the coordinator dispatches it, or Ada decides whether to drop it.", "needs_input"),
+            ("the coordinator dispatches it, or Ada decides whether to drop it.", None),
+            ("Remaining: Security review on the PR; or Ada decides.", "needs_input"),
+        ]:
+            with self.subTest(reason=reason, kind=kind):
+                self.assertTrue(needs.kanban_needs_you(reason, kind), reason)
+
+        needs._PATTERN_CACHE.clear()
+        try:
+            with mock.patch.object(
+                needs,
+                "_settings",
+                lambda: {"principal_name": "Ada", "role_words": "owner, operator"},
+            ):
+                for reason in [
+                    "Robin/operator input is needed to reconcile a contradictory judge.",
+                    "Card owner decision needed before merge.",
+                    "Org owner approval is needed.",
+                    "Repository owner input is needed.",
+                ]:
+                    with self.subTest(role_words=True, reason=reason):
+                        self.assertIsNone(needs.kanban_needs_you(reason, "needs_input"), reason)
+                for reason in [
+                    "Owner decision needed before merge.",
+                    "Operator input is needed.",
+                ]:
+                    with self.subTest(role_words=True, reason=reason):
+                        self.assertTrue(needs.kanban_needs_you(reason, "needs_input"), reason)
+        finally:
+            needs._PATTERN_CACHE.clear()
+
+
 if __name__ == "__main__":
     unittest.main()
