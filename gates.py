@@ -82,7 +82,7 @@ _NON_BLOCKING_ONCE_PLAN = re.compile(
     r"\b(?:(?:we|i|they)\s+will|(?:ok|okay)\s+to)\s+"
     r"(?:ship|merge|release|deploy|publish)\b.{0,40}\bonce\s+"
     r"(?:[A-Z][\w'-]*|the\s+[A-Z][\w'-]*)\b.{0,20}"
-    r"(?:approves?|signs? off|confirms?)\b",
+    r"(?:approves?|decides?|signs? off|confirms?)\b",
     re.IGNORECASE,
 )
 _CONDITIONAL_GATE = re.compile(r"\b(?:without|until)\b", re.IGNORECASE)
@@ -235,18 +235,135 @@ def _match_is_negated(text: str, match: re.Match[str]) -> bool:
     )
 
 
+# Role words like "owner" / "operator" must not gate when qualified by another party
+# ("card owner", "org owner", "repository owner").
+_QUALIFIED_ROLE_PREFIX = re.compile(
+    r"\b(?:card|org|organization|repository|repo|project|board|seat|task|ticket|"
+    r"pr|issue|team|service|host|cluster|fleet|system|account|domain|channel)\s+$",
+    re.IGNORECASE,
+)
+_ROLE_HEAD = re.compile(r"^(?:owner|operator)\b", re.IGNORECASE)
+_NEXT_STEPS_HEADER = re.compile(
+    r"\b(?:remaining|next(?:\s+steps?)?|action(?:\s+items?)?|to\s+unblock|"
+    r"still\s+needed|waiting\s+on|blocked\s+on)\s*:",
+    re.IGNORECASE,
+)
+_NEXT_STEPS_END = re.compile(r"[.!?](?:\s|$)|\n\s*\n")
+_CROSS_REF_MENTION = re.compile(
+    r"\b(?:tracked|handled|managed|covered|filed|logged|queued|resolved|merged|"
+    r"landed|shipped|closed|completed|done|addressed)\s+"
+    r"(?:on|in|under|at)\s+(?:another|a\s+separate|other|that)\s+"
+    r"(?:card|task|issue|pr|thread|board|queue)\b"
+    r"|\b(?:on|in)\s+(?:another|a\s+separate)\s+(?:card|task|issue|pr|thread|board)\b"
+    r"|\b(?:out\s+of\s+scope|unrelated|elsewhere|not\s+blocking|non-blocking)\b",
+    re.IGNORECASE,
+)
+_ARTIFACT_NOUN = (
+    r"(?:batch|pr|pull\s+request|branch|card|task|issue|ticket|commit|comment|"
+    r"note|thread|work|patch|slot|queue|repo|repository|build|run|test|tests|"
+    r"suite|session|fork|clone|env|environment|workspace|machine|host|setup|"
+    r"config|draft|doc|docs|report)"
+)
+_POSSESSIVE_ARTIFACT = re.compile(r"^['’]s\s+" + _ARTIFACT_NOUN + r"\b", re.IGNORECASE)
+_PASSIVE_AFTER = re.compile(
+    r"^\s+(?:(?:was|were|has\s+been|had\s+been)\s+"
+    r"(?:told|notified|informed|pinged|cc['’]?d|updated|added|removed)"
+    r"|(?:opened|created|filed|reported|flagged|noted)\s+(?:this|the|it|a))\b",
+    re.IGNORECASE,
+)
+_PASSIVE_BEFORE = re.compile(
+    r"\b(?:opened|created|filed|reported|flagged|noted)\s+by\s+$",
+    re.IGNORECASE,
+)
+
+
 def _match_is_standalone(text: str, match: re.Match[str]) -> bool:
     before = text[match.start() - 1] if match.start() else ""
     after = text[match.end()] if match.end() < len(text) else ""
-    return not (before and before in _TOKEN_GLUE) and not (
-        after and after in _TOKEN_GLUE
+    if (before and before in _TOKEN_GLUE) or (after and after in _TOKEN_GLUE):
+        return False
+    if _ROLE_HEAD.match(match.group()) and _QUALIFIED_ROLE_PREFIX.search(
+        text[: match.start()]
+    ):
+        return False
+    return True
+
+
+def _sentence_bounds(text: str, pos: int) -> tuple[int, int]:
+    start = 0
+    for sep in re.finditer(r"[.!?\n;]+", text[:pos]):
+        start = sep.end()
+    end_match = re.search(r"[.!?\n;]+", text[pos:])
+    end = pos + end_match.start() if end_match else len(text)
+    return start, end
+
+
+def _any_plain_match(
+    text: str, pattern: re.Pattern[str] | None, *, check_negated: bool = True
+) -> bool:
+    if pattern is None:
+        return False
+    return any(
+        _match_is_standalone(text, m)
+        and (not check_negated or not _match_is_negated(text, m))
+        for m in pattern.finditer(text)
     )
+
+
+def _name_is_passing_mention(
+    reason: str, match: re.Match[str], pats: dict[str, re.Pattern[str]]
+) -> bool:
+    # If the reason states next steps (Remaining: ... / Next: ...) and none of
+    # them name the principal, a mention elsewhere is background context only.
+    headers = list(_NEXT_STEPS_HEADER.finditer(reason))
+    if headers:
+        inside_any = False
+        other_only_steps = False
+        for header in headers:
+            end_m = _NEXT_STEPS_END.search(reason, header.end())
+            sec_end = end_m.start() if end_m else len(reason)
+            if header.start() <= match.start() < sec_end:
+                inside_any = True
+            section = reason[header.end() : sec_end]
+            has_principal = (
+                _any_plain_match(section, pats.get("_GATE"))
+                or _any_plain_match(section, pats.get("_HANDS_ON"))
+                or _any_plain_match(section, pats.get("_NAMES"))
+            )
+            if not has_principal:
+                other_only_steps = True
+        if other_only_steps and not inside_any:
+            return True
+
+    s_start, s_end = _sentence_bounds(reason, match.start())
+    sent = reason[s_start:s_end]
+    local_start = match.start() - s_start
+    local_end = match.end() - s_start
+    if _CROSS_REF_MENTION.search(sent):
+        return True
+    if _POSSESSIVE_ARTIFACT.match(sent[local_end:]):
+        return True
+    if _PASSIVE_AFTER.match(sent[local_end:]) or _PASSIVE_BEFORE.search(
+        sent[:local_start]
+    ):
+        return True
+    return False
 
 
 def _any_gate(reason: str, pats: dict[str, re.Pattern[str]]) -> bool:
     return any(
         not _match_is_negated(reason, m) and _match_is_standalone(reason, m)
         for m in pats["_GATE"].finditer(reason)
+    )
+
+
+def _any_hands_on(reason: str, pats: dict[str, re.Pattern[str]]) -> bool:
+    pat = pats.get("_HANDS_ON")
+    if pat is None:
+        return False
+    return any(
+        not _match_is_negated(reason, m) and _match_is_standalone(reason, m)
+        for m in pat.finditer(reason)
     )
 
 
@@ -258,5 +375,6 @@ def _any_name(reason: str, pats: dict[str, re.Pattern[str]]) -> bool:
         and not any(
             g.start() <= m.start() and m.end() <= g.end() for g in negated_gates
         )
+        and not _name_is_passing_mention(reason, m, pats)
         for m in pats["_NAMES"].finditer(reason)
     )
