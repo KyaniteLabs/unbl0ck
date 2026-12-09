@@ -18,20 +18,37 @@ needs._settings = lambda: {"principal_name": "Ada", "comment_author": "ada"}
 
 
 @contextlib.contextmanager
-def fake_hermes(kanban_db, kanban_db_connect):
+def fake_hermes(kanban_db, kanban_db_connect, config=None):
+    """Fake every ``hermes_cli`` module needs.py imports lazily.
+
+    *config* is what ``hermes_cli.config.load_config_readonly()`` returns; a test may change it in
+    place. Each module is replaced for the whole context and restored afterwards, so a test gives the
+    same result whichever test imported the real ``hermes_cli`` first: after #101 a release in this
+    harness passed only when another module had already imported ``hermes_cli.config``.
+    Yields the fake ``hermes_cli.config`` module.
+    """
+    config = {} if config is None else config
     pkg = types.ModuleType("hermes_cli")
     pkg.kanban_db, pkg.kanban_db_connect = kanban_db, kanban_db_connect
-    names = ("hermes_cli", "hermes_cli.kanban_db", "hermes_cli.kanban_db_connect")
+    fake_config = types.ModuleType("hermes_cli.config")
+    fake_config.load_config_readonly = lambda: config
+    names = (
+        "hermes_cli",
+        "hermes_cli.kanban_db",
+        "hermes_cli.kanban_db_connect",
+        "hermes_cli.config",
+    )
     saved = {name: sys.modules.get(name) for name in names}
     sys.modules.update(
         {
             "hermes_cli": pkg,
             "hermes_cli.kanban_db": kanban_db,
             "hermes_cli.kanban_db_connect": kanban_db_connect,
+            "hermes_cli.config": fake_config,
         }
     )
     try:
-        yield
+        yield fake_config
     finally:
         for name, module in saved.items():
             if module is None:
@@ -522,8 +539,9 @@ class FakeKanban(unittest.TestCase):
             ),
             unblock_task=lambda c, t: self.calls.append(("unblock", t)) or True,
         )
-        self.stack = fake_hermes(kdb, fake_connect())
-        self.stack.__enter__()
+        self.config = {}
+        self.stack = fake_hermes(kdb, fake_connect(), config=self.config)
+        self.fake_config = self.stack.__enter__()
 
         def release(conn, db, task_id, version):
             self.calls.append(("unblock", task_id))
@@ -559,6 +577,59 @@ class FakeKanban(unittest.TestCase):
     def test_answer_only(self):
         needs.answer_card("factory", "t_1", "noted", release=False)
         self.assertEqual([c[0] for c in self.calls], ["comment"])
+
+    def test_release_is_refused_on_a_board_the_gateway_does_not_dispatch(self):
+        self.config["kanban"] = {"dispatch": {"boards": ["factory"]}}
+        needs.answer_card("factory", "t_1", "Go with A", release=True, version="11")
+        self.assertEqual(
+            self.calls, [("comment", "t_1", "ada", "Go with A"), ("unblock", "t_1")]
+        )
+        self.calls.clear()
+        with self.assertRaisesRegex(RuntimeError, "Board 'default' is not dispatched"):
+            needs.answer_card("default", "t_1", "Go with A", release=True, version="11")
+        self.assertEqual(self.calls, [])  # refused before the answer is written
+        needs.answer_card("default", "t_1", "Go with A", release=False)
+        self.assertEqual([c[0] for c in self.calls], ["comment"])
+
+    def test_an_empty_dispatch_list_refuses_release_on_every_board(self):
+        self.config["kanban"] = {"dispatch": {"boards": []}}
+        with self.assertRaisesRegex(RuntimeError, "Board 'factory' is not dispatched"):
+            needs.answer_card("factory", "t_1", "Go with A", release=True, version="11")
+        self.assertEqual(self.calls, [])
+
+    def test_a_malformed_dispatch_list_disables_release_but_not_answers(self):
+        self.config["kanban"] = {"dispatch": {"boards": "factory"}}  # one string, not a list
+        with self.assertRaisesRegex(RuntimeError, "Kanban release is disabled"):
+            needs.answer_card("factory", "t_1", "Go with A", release=True, version="11")
+        self.assertEqual(self.calls, [])
+        needs.answer_card("factory", "t_1", "Go with A", release=False)
+        self.assertEqual([c[0] for c in self.calls], ["comment"])
+
+    def test_an_unreadable_config_disables_release_but_not_answers(self):
+        class Unreadable(dict):
+            read_error = "config.yaml: could not be parsed"
+
+        self.fake_config.load_config_readonly = Unreadable
+        with self.assertRaisesRegex(RuntimeError, "Kanban release is disabled"):
+            needs.answer_card("factory", "t_1", "Go with A", release=True, version="11")
+        self.assertEqual(self.calls, [])
+        needs.answer_card("factory", "t_1", "Go with A", release=False)
+        self.assertEqual([c[0] for c in self.calls], ["comment"])
+
+    def test_queue_labels_a_card_whose_board_is_not_dispatched(self):
+        sys.modules["hermes_cli.kanban_db"].list_tasks = lambda c, status=None: (
+            [self.task] if status == "blocked" else []
+        )
+        self.config["kanban"] = {"dispatch": {"boards": ["factory"]}}
+        (it,) = needs.kanban_items(boards=["default"])
+        self.assertIn("Board 'default' is not dispatched", it["release_blocked"])
+        (it,) = needs.kanban_items(boards=["factory"])
+        self.assertFalse(it.get("release_blocked"))
+        self.config["kanban"] = {"dispatch": {"boards": "factory"}}
+        (it,) = needs.kanban_items(boards=["default"])
+        (it2,) = needs.kanban_items(boards=["factory"])
+        self.assertIn("Kanban release is disabled", it["release_blocked"])
+        self.assertEqual(it["release_blocked"], it2["release_blocked"])
 
     def test_empty_and_missing(self):
         with self.assertRaises(ValueError):
