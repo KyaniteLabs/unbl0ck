@@ -120,6 +120,10 @@ suspends chat collection, model features and Kanban answers until repaired. Heal
 sources remain usable. See [verification](docs/verification.md) for tested paths and
 the live checks still required before acceptance.
 
+## Want it set up for you?
+
+KyaniteLabs installs and configures Hermes Agent setups for a fixed price: <https://kyanitelabs.tech/hermes-setup>
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
