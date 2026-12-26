@@ -231,7 +231,15 @@ def main():
         # Empty workflow_run PR metadata is common for forks; list live PRs in that case.
         numbers = [number] if number is not None else list(relay.open_numbers())
         failed = False
+        webhook_unreachable = False
         for number in numbers:
+            if webhook_unreachable:
+                print(
+                    f"Security review delivery for PR {number} skipped after receiver outage; reconcile again later",
+                    file=sys.stderr,
+                )
+                failed = True
+                continue
             try:
                 result = relay.deliver(number, include_drafts=include_drafts)
                 print(json.dumps(result))
@@ -241,6 +249,8 @@ def main():
             except BridgeError as exc:
                 print(f"Security review delivery for PR {number} failed: {exc}", file=sys.stderr)
                 failed = True
+                if "Request failed after four attempts" in str(exc):
+                    webhook_unreachable = True
         return int(failed)
     except (BridgeError, ValueError):
         # Environment, endpoint and transport diagnostics may contain secrets/private URLs.
