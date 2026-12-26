@@ -4,7 +4,7 @@ on:
     workflows: [Plugin gate]
     types: [completed]
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '0 */2 * * *'
   workflow_dispatch:
     inputs:
       pr_number:
@@ -24,9 +24,13 @@ concurrency:
 jobs:
   deliver:
     # A cancelled gate run was superseded by a newer push, whose own completion reconciles.
-    if: github.event_name != 'workflow_run' || github.event.workflow_run.conclusion != 'cancelled'
+    # Post-merge trunk push runs of Plugin gate are not PR heads needing merge approval.
+    if: >-
+      github.event_name != 'workflow_run' ||
+      (github.event.workflow_run.conclusion != 'cancelled' &&
+       github.event.workflow_run.event != 'push')
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
     steps:
       # Always trusted default-branch code. Never check out a PR, read its artifacts,
       # or interpolate its title/body/branch into a shell with these secrets.

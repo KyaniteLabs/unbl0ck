@@ -277,3 +277,29 @@ def test_retry_after_and_native_minute_window_allow_later_prs_to_progress():
     waits = []
     relay.Transport(opener=Opener([retry, Response(b'{}')]), sleep=waits.append).request(ENDPOINT)
     assert waits == [75]
+
+
+def test_multi_pr_sweep_short_circuits_remaining_deliveries_after_receiver_outage(monkeypatch):
+    delivered = []
+
+    class OutageRelay:
+        def __init__(self, **_kwargs):
+            pass
+
+        def open_numbers(self):
+            return [94, 100, 106]
+
+        def deliver(self, number, *, include_drafts=False):
+            delivered.append(number)
+            raise relay.BridgeError("Request failed after four attempts (transport unavailable)")
+
+    monkeypatch.setattr(relay, "Relay", OutageRelay)
+    monkeypatch.setenv("GITHUB_TOKEN", "synthetic-token")
+    monkeypatch.setenv("HERMES_SECURITY_WEBHOOK_URL", ENDPOINT)
+    monkeypatch.setenv("HERMES_SECURITY_WEBHOOK_SECRET", SECRET)
+    monkeypatch.setenv("HERMES_SECURITY_GITHUB_USER_ID", "1234")
+    monkeypatch.delenv("PR_NUMBER", raising=False)
+    monkeypatch.setattr(sys, "argv", ["security_review.py"])
+
+    assert relay.main() == 1
+    assert delivered == [94]
