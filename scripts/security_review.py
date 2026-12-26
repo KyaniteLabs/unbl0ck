@@ -33,6 +33,10 @@ class BridgeError(RuntimeError):
     """Delivery or authenticated review reconciliation failed."""
 
 
+class TransportRetryExhausted(BridgeError):
+    """The specific transport request exhausted its bounded retries."""
+
+
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, *args, **kwargs):
         return None  # never forward credentials or signed requests to another URL
@@ -84,7 +88,7 @@ class Transport:
                 status = "transport unavailable"
             if attempt < 3:
                 self.sleep(delay)
-        raise BridgeError(f"Request failed after four attempts ({status})")
+        raise TransportRetryExhausted(f"Request failed after four attempts ({status})")
 
 
 @dataclass(frozen=True)
@@ -130,6 +134,7 @@ class Relay:
         self.token, self.endpoint, self.secret = token, endpoint, secret
         self.security_user_id = security_user_id
         self.transport = transport or Transport()
+        self._receiver_unreachable = False
 
     def github(self, path):
         status, result = self.transport.request(f"https://api.github.com/repos/{REPOSITORY}/{path}", token=self.token)
@@ -204,11 +209,20 @@ class Relay:
         verdict = self.verdict(snapshot, review_id)
         if verdict:
             return verdict
+        if self._receiver_unreachable:
+            return {"number": number, "head_sha": snapshot.head_sha, "base_sha": snapshot.base_sha,
+                    "review_id": review_id, "status": "pending", "delivery": "deferred"}
         signature = "sha256=" + hmac.new(self.secret.encode(), body, hashlib.sha256).hexdigest()
-        status, receipt = self.transport.request(self.endpoint, body=body, headers={
-            "Content-Type": "application/json", "X-Hub-Signature-256": signature,
-            "X-GitHub-Event": EVENT, "X-GitHub-Delivery": review_id,
-        })
+        try:
+            status, receipt = self.transport.request(self.endpoint, body=body, headers={
+                "Content-Type": "application/json", "X-Hub-Signature-256": signature,
+                "X-GitHub-Event": EVENT, "X-GitHub-Delivery": review_id,
+            })
+        except TransportRetryExhausted:
+            # Only the receiver request can trip the sweep's circuit breaker.
+            # Later GitHub reads and existing exact-pair verdicts still reconcile.
+            self._receiver_unreachable = True
+            raise
         if not isinstance(receipt, dict) or receipt.get("delivery_id") != review_id:
             raise BridgeError("Hermes did not return a matching delivery acknowledgement")
         accepted = status == 202 and receipt.get("status") == "accepted" and receipt.get("route") == ROUTE and receipt.get("event") == EVENT and "cron_job" not in receipt
@@ -231,15 +245,7 @@ def main():
         # Empty workflow_run PR metadata is common for forks; list live PRs in that case.
         numbers = [number] if number is not None else list(relay.open_numbers())
         failed = False
-        webhook_unreachable = False
         for number in numbers:
-            if webhook_unreachable:
-                print(
-                    f"Security review delivery for PR {number} skipped after receiver outage; reconcile again later",
-                    file=sys.stderr,
-                )
-                failed = True
-                continue
             try:
                 result = relay.deliver(number, include_drafts=include_drafts)
                 print(json.dumps(result))
@@ -249,8 +255,6 @@ def main():
             except BridgeError as exc:
                 print(f"Security review delivery for PR {number} failed: {exc}", file=sys.stderr)
                 failed = True
-                if "Request failed after four attempts" in str(exc):
-                    webhook_unreachable = True
         return int(failed)
     except (BridgeError, ValueError):
         # Environment, endpoint and transport diagnostics may contain secrets/private URLs.
